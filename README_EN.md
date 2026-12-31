@@ -1,4 +1,4 @@
-# ABU SAAD Universal Installer v1.3
+# GitHubEasy — download any GitHub tool to your phone
 
 A safe-by-default GitHub source downloader and dependency helper for Termux / Android.
 

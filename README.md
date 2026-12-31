@@ -1,6 +1,11 @@
-# مثبّت أبو سعد — ABU SAAD Installer
+# GitHubEasy — حمّل أي أداة من GitHub إلى جوالك
 
 **رابط GitHub واحد. يثبّت على طول، ويعطيك الزبدة.**
+
+> حمّل أي أداة من GitHub إلى جوالك وثبّتها برابط واحد.
+> Paste a GitHub link — it downloads the tool to your phone, installs everything, and gives you the bottom line.
+> 粘贴 GitHub 链接，即可将工具下载到手机、安装一切，并给出要点。
+> Cole um link do GitHub: ele baixa a ferramenta no seu celular, instala tudo e entrega o essencial.
 
 تعبت كل مرة تفتح README وتدوّر طريقة التثبيت وتسأل؟ هذا المثبّت يسويها عنك على Termux:
 تعطيه رابط المشروع، فينزّله، يختصر لك وش هو وكيف يشتغل، يثبّت كل شيء بموافقة وحدة،
