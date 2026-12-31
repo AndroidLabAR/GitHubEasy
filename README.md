@@ -1,5 +1,10 @@
 # GitHubEasy — حمّل أي أداة من GitHub إلى جوالك
 
+[![Release](https://img.shields.io/github/v/release/AndroidLabAR/GitHubEasy)](https://github.com/AndroidLabAR/GitHubEasy/releases)
+[![Stars](https://img.shields.io/github/stars/AndroidLabAR/GitHubEasy)](https://github.com/AndroidLabAR/GitHubEasy/stargazers)
+[![Downloads](https://img.shields.io/github/downloads/AndroidLabAR/GitHubEasy/total)](https://github.com/AndroidLabAR/GitHubEasy/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
 **رابط GitHub واحد. يثبّت على طول، ويعطيك الزبدة.**
 
 > حمّل أي أداة من GitHub إلى جوالك وثبّتها برابط واحد.
