@@ -79,3 +79,8 @@ python -m unittest -v
 MIT — استخدمه وعدّله ووزّعه بحرية.
 
 صُنع بواسطة **أبو سعد** — تابع جديد المشروع وأدوات أندرويد وTermux على X: [@AndroidLabAR](https://x.com/AndroidLabAR)
+
+---
+
+إذا فادك المشروع، عطنا نجمة ⭐ على GitHub — تساعد ناس أكثر يلقونه.
+If it helped you, star the repo ⭐ — it helps more people find it.
