@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""ABU SAAD Universal Installer v1.3. Safe-by-default GitHub project helper."""
-import argparse, json, locale, os, re, shutil, ssl, stat, subprocess, sys, tempfile, time, urllib.request, urllib.error, urllib.parse, zipfile, hashlib
+"""ABU SAAD Universal Installer v1.6. Safe-by-default GitHub project helper."""
+import argparse, html, json, locale, os, re, shutil, ssl, stat, subprocess, sys, tempfile, time, urllib.request, urllib.error, urllib.parse, zipfile, hashlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.3"
+VERSION = "1.6"
 MAX_SOURCE_BYTES = 500 * 1024 * 1024
 MAX_RELEASE_BYTES = 1024 * 1024 * 1024
 MAX_ARCHIVE_ENTRIES = 20000
@@ -56,6 +56,7 @@ S = {
 "installing":"Running approved dependency installation…", "checksum":"SHA-256",
 "need_tool":"Required tool is missing", "composerwarn":"Composer plugins/scripts may run code. Review composer.json first.",
 "arabic_setup":"Installing optional Arabic terminal support…", "arabic_ok":"Arabic support installed. Restart the installer.",
+"api_fallback":"GitHub API limit reached or unavailable; downloading the public archive directly from codeload.github.com instead.",
 "help":"Run with --help to see command-line options.", "search_q":"Search query: ", "projects":"Downloaded projects", "no_projects":"No downloaded projects yet.", "project_pick":"Project name for update/remove (blank to return): ", "project_action":"1) Update  2) Remove  3) Return: ", "remove_confirm":"Remove this project permanently? Type YES: ", "removed":"Removed", "inspect_only":"Inspect only; nothing was downloaded.", "auto":"Install everything + give me the bottom line", "bottom_line":"THE BOTTOM LINE", "auto_plan":"Install plan", "auto_approve":"Type YES to install everything above: ", "run_now":"Run it now? Type YES: ", "summary_saved":"Bottom line saved to"
 },
 "ar": {
@@ -88,6 +89,7 @@ S = {
 "installing":"جارٍ تثبيت الاعتماديات بعد الموافقة…", "checksum":"بصمة SHA-256",
 "need_tool":"الأداة المطلوبة غير مثبتة", "composerwarn":"قد تشغّل إضافات Composer أوامراً برمجية. راجع composer.json أولاً.",
 "arabic_setup":"جارٍ تثبيت دعم العربية الاختياري…", "arabic_ok":"تم تثبيت دعم العربية. أعد تشغيل المثبّت.",
+"api_fallback":"حد GitHub API منتهي أو الخدمة غير متاحة؛ أنزّل أرشيف المستودع العام مباشرة من codeload.github.com بدلًا من ذلك.",
 "help":"استخدم --help لعرض خيارات سطر الأوامر.", "search_q":"عبارة البحث: ", "projects":"المشاريع المنزلة", "no_projects":"لا توجد مشاريع منزلة بعد.", "project_pick":"اسم المشروع للتحديث/الحذف (فارغ للعودة): ", "project_action":"1) تحديث  2) حذف  3) عودة: ", "remove_confirm":"حذف هذا المشروع نهائيًا؟ اكتب YES: ", "removed":"تم الحذف", "inspect_only":"فحص فقط؛ لم يتم تنزيل شيء.", "auto":"ثبّت الكل واعطني الزبدة", "bottom_line":"الزبدة", "auto_plan":"خطة التثبيت", "auto_approve":"اكتب YES لتثبيت كل ما سبق: ", "run_now":"تشغّله الحين؟ اكتب YES: ", "summary_saved":"انحفظت الزبدة في"
 }}
 def t(k):
@@ -108,6 +110,23 @@ def clean(value):
     """Strip terminal escape/control characters from untrusted remote text."""
     text = ANSI_RE.sub("", str(value))
     return "".join(ch if ch in "\n\t" or ord(ch) >= 32 else "�" for ch in text)
+
+def is_termux():
+    """True only inside a real Termux environment (never guessed)."""
+    if os.environ.get("TERMUX_VERSION"): return True
+    prefix = os.environ.get("PREFIX", "")
+    if "com.termux" in prefix: return True
+    return Path("/data/data/com.termux/files/usr").is_dir()
+
+def strip_html(text):
+    """Remove HTML tags/entities and Markdown link syntax from README text."""
+    text = html.unescape(str(text))
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", text)          # images/badges
+    text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)      # links -> text
+    text = re.sub(r"\[([^\]]+)\]\[[^\]]*\]", r"\1", text)     # reference links -> text
+    text = re.sub(r"<[^>]+>", " ", text)                            # tags
+    text = html.unescape(text)
+    return clean(re.sub(r"\s+", " ", text)).strip()
 
 def hash_file(path):
     digest = hashlib.sha256()
@@ -156,6 +175,13 @@ def download_to_file(url, target, max_bytes, timeout=180, expected_sha256=None, 
             if expected_sha256 and checksum.lower() != expected_sha256.strip().lower():
                 raise ValueError(f"SHA-256 mismatch: got {checksum}, expected {expected_sha256.strip().lower()}")
             return checksum, total
+        except urllib.error.HTTPError as e:
+            # A definitive 4xx (e.g. 404 for a guessed branch) will not fix
+            # itself on retry; surface it at once so callers can fall back.
+            if e.code not in (408, 429) and e.code < 500:
+                raise
+            last_error = e
+            if attempt < 2: time.sleep(2 ** attempt)
         except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
             last_error = e
             if attempt < 2: time.sleep(2 ** attempt)
@@ -202,6 +228,9 @@ def fetch(url, timeout=45, headers=None):
     h.update(headers or {})
     return _OPENER.open(urllib.request.Request(url, headers=h), timeout=timeout)
 
+class GitHubRateLimitError(RuntimeError):
+    """GitHub API quota exhausted; public archives can bypass the API."""
+
 def api(url):
     last_error = None
     for attempt in range(3):
@@ -213,13 +242,74 @@ def api(url):
                 wait = e.headers.get("Retry-After") if e.headers else None
                 time.sleep(min(int(wait), 10) if wait and str(wait).isdigit() else 2 ** attempt)
                 last_error = e; continue
-            if e.code == 403 and e.headers and e.headers.get("X-RateLimit-Remaining") == "0":
-                raise RuntimeError("GitHub API rate limit reached. Set GITHUB_TOKEN or wait and retry.") from e
+            if e.code == 403 and e.headers and (e.headers.get("X-RateLimit-Remaining") == "0"
+                                                 or e.headers.get("Retry-After")):
+                raise GitHubRateLimitError("GitHub API rate limit reached. Set GITHUB_TOKEN or wait and retry.") from e
+            if e.code == 429:
+                raise GitHubRateLimitError("GitHub API rate limit reached. Set GITHUB_TOKEN or wait and retry.") from e
             raise
         except (urllib.error.URLError, TimeoutError) as e:
             last_error = e
             if attempt < 2: time.sleep(2 ** attempt)
     raise RuntimeError(f"GitHub API request failed: {last_error}")
+
+def api_unavailable(exc):
+    """True when the API failed from quota/outage, so a public archive
+    download can legitimately bypass it. Auth/not-found errors are not
+    bypassable and must surface as-is."""
+    if isinstance(exc, GitHubRateLimitError):
+        return True
+    if isinstance(exc, urllib.error.HTTPError):
+        if exc.code == 429 or exc.code >= 500:
+            return True
+        if exc.code == 403 and exc.headers and (
+                exc.headers.get("X-RateLimit-Remaining") == "0"
+                or exc.headers.get("Retry-After")):
+            return True
+        return False
+    if isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError)):
+        return True
+    if isinstance(exc, RuntimeError):
+        message = str(exc)
+        return ("rate limit" in message.lower()
+                or message.startswith("GitHub API request failed")
+                or message.startswith("Download failed after"))
+    return False
+
+def codeload_candidates(owner, repo, ref=None):
+    """Direct archive URLs that need no API. A named ref may be a branch,
+    a tag, or a commit SHA, so try each form; without a ref the default
+    branch is unknowable without the API, so try main then master."""
+    base = f"https://codeload.github.com/{owner}/{repo}/zip"
+    if ref:
+        quoted = urllib.parse.quote(validate_ref(ref), safe="/")
+        return [(ref, f"{base}/refs/heads/{quoted}"),
+                (ref, f"{base}/refs/tags/{quoted}"),
+                (ref, f"{base}/{quoted}")]
+    return [(branch, f"{base}/refs/heads/{branch}") for branch in ("main", "master")]
+
+def download_codeload(owner, repo, archive, ref=None, expected_sha256=None):
+    """Fallback source download bypassing the API. Same size limit and
+    SHA-256 verification as the API path; extraction safety is unchanged.
+    No Authorization is sent: fetch() only attaches the token for
+    api.github.com/github.com, never for codeload.github.com."""
+    say("api_fallback")
+    last_error = None
+    for branch, url in codeload_candidates(owner, repo, ref):
+        archive.unlink(missing_ok=True)
+        try:
+            checksum, _ = download_to_file(
+                url, archive, MAX_SOURCE_BYTES, timeout=300,
+                expected_sha256=expected_sha256, resume=False)
+            return checksum, branch
+        except ValueError:
+            raise  # checksum mismatch: never silently try another archive
+        except (urllib.error.URLError, TimeoutError, ConnectionError, RuntimeError) as e:
+            last_error = e
+            continue
+    raise RuntimeError(
+        "Direct archive download from codeload.github.com also failed "
+        f"(repository may be private or the ref may not exist): {last_error}")
 
 def validate_ref(ref):
     if ref is None: return None
@@ -298,8 +388,15 @@ def detect(project):
     has_apk = any(p.suffix.lower() == ".apk" for p in project.rglob("*") if p.is_file())
     return detect_names(names, has_apk)
 
+def main_readme(project):
+    """Only the primary README.md — never translated README.xx.md variants."""
+    for name in ("README.md", "readme.md", "Readme.md", "README"):
+        candidate = project / name
+        if candidate.is_file(): return candidate
+    return None
+
 def preview(project):
-    readme=next((p for p in project.iterdir() if p.is_file() and p.name.lower().startswith("readme")),None)
+    readme=main_readme(project)
     if not readme: say("no_readme"); return
     try:
         lines=readme.read_text(encoding="utf-8",errors="replace").splitlines()[:18]
@@ -307,11 +404,45 @@ def preview(project):
         for line in lines: print(clean(line)[:180])
     except OSError: pass
 
-def install_python(project, use_venv=False, approve=True):
+def python_install_command(project):
+    """Install the project itself when it is a package (pyproject/setup.py),
+    so its console entry points exist; requirements.txt alone never does.
+    Extra requirements are installed in the same approved pip run."""
     req=project/"requirements.txt"
-    if req.is_file(): cmd=[sys.executable,"-m","pip","install","-r",str(req)]
-    elif (project/"pyproject.toml").is_file() or (project/"setup.py").is_file():
+    if (project/"pyproject.toml").is_file() or (project/"setup.py").is_file():
         cmd=[sys.executable,"-m","pip","install",str(project)]
+        if req.is_file(): cmd += ["-r",str(req)]
+        return cmd
+    if req.is_file(): return [sys.executable,"-m","pip","install","-r",str(req)]
+    return None
+
+TERMUX_PKG = {"npm": "nodejs", "go": "golang", "cargo": "rust", "composer": "composer",
+              "bundle": "ruby", "mvn": "maven", "mix": "elixir", "python": "python"}
+
+def tool_install_hint(tool):
+    """pkg is Termux-only; elsewhere suggest the platform's normal route."""
+    if is_termux():
+        if tool in TERMUX_PKG: return f"Termux: pkg install {TERMUX_PKG[tool]}"
+        if tool == "dart": return "Termux: install Dart/Flutter SDK (no official pkg package)"
+        if tool == "dotnet": return "Termux: install the .NET SDK (no official pkg package)"
+        return f"Termux: install {tool}"
+    hints = {
+        "npm": "Install Node.js from https://nodejs.org (or your OS package manager, e.g. apt install nodejs npm / brew install node).",
+        "go": "Install Go from https://go.dev/dl/ (or apt install golang-go / brew install go).",
+        "cargo": "Install Rust via https://rustup.rs (or apt install cargo / brew install rust).",
+        "composer": "Install Composer from https://getcomposer.org (or apt install composer / brew install composer).",
+        "bundle": "Install Ruby from https://www.ruby-lang.org (or apt install ruby-full / brew install ruby), then: gem install bundler",
+        "dart": "Install the Dart/Flutter SDK from https://dart.dev/get-dart",
+        "mix": "Install Elixir from https://elixir-lang.org/install.html (or apt install elixir / brew install elixir).",
+        "mvn": "Install Maven from https://maven.apache.org (or apt install maven / brew install maven).",
+        "dotnet": "Install the .NET SDK from https://dotnet.microsoft.com/download",
+        "python": "Install Python from https://www.python.org/downloads/",
+    }
+    return hints.get(tool, f"Install {tool} using your OS package manager.")
+
+def install_python(project, use_venv=False, approve=True):
+    cmd=python_install_command(project)
+    if cmd is not None: pass
     elif (project/"Pipfile").is_file():
         print("Pipfile detected; install pipenv separately and review the file.")
         return
@@ -331,12 +462,18 @@ def install_python(project, use_venv=False, approve=True):
             print("venv creation failed; nothing was installed."); return False
     return subprocess.run(cmd,cwd=str(project),check=False).returncode == 0
 
+def node_install_command(project):
+    """Production dependencies only; devDependencies can be 100MB+ of test tooling."""
+    base = ["npm", "ci"] if (project/"package-lock.json").is_file() else ["npm", "install"]
+    return base + ["--omit=dev"]
+
 def install_node(project, approve=True):
-    if not (project/"package.json").is_file(): say("no_nodefile"); return
-    if not shutil.which("npm"): say("need_node"); return
+    if not (project/"package.json").is_file(): say("no_nodefile"); return False
+    if not shutil.which("npm"):
+        print(f"{t('need_tool')}: npm")
+        print(tool_install_hint("npm")); return False
     say("npmwarn"); show_json_scripts(project/"package.json", ["scripts"])
-    lock = (project/"package-lock.json").is_file()
-    cmd=["npm","ci"] if lock else ["npm","install"]
+    cmd=node_install_command(project)
     print(" ".join(cmd))
     if approve and ask("approve")!="YES": say("cancel"); return False
     say("installing"); return subprocess.run(cmd,cwd=str(project),check=False).returncode == 0
@@ -357,12 +494,8 @@ def install_other(kind, project, approve=True):
         print(f"{filename} not found."); return
     if not shutil.which(tool):
         print(f"{t('need_tool')}: {tool}")
-        hints = {"go": "pkg install golang", "composer": "pkg install composer",
-                 "bundle": "pkg install ruby", "dart": "install Dart/Flutter SDK",
-                 "mix": "pkg install elixir", "mvn": "pkg install maven",
-                 "dotnet": "install the .NET SDK", "cargo": "install Rust/Cargo by a trusted Termux-compatible method"}
-        print("Termux: " + hints.get(tool, f"install {tool}"))
-        return
+        print(tool_install_hint(tool))
+        return False
     if runs_scripts:
         say("composerwarn")
         if filename and filename.endswith(".json"):
@@ -388,22 +521,28 @@ README_HEADINGS = ("install", "installation", "setup", "getting started", "usage
                    "تثبيت", "التثبيت", "تشغيل", "التشغيل", "استخدام", "الاستخدام", "البدء")
 
 def read_readme(project):
-    readme = next((p for p in project.iterdir() if p.is_file() and p.name.lower().startswith("readme")), None)
+    readme = main_readme(project)
     if not readme: return ""
     try: return readme.read_text(encoding="utf-8", errors="replace")[:200000]
     except OSError: return ""
 
 def readme_first_paragraph(text):
     lines = []
-    for line in text.splitlines():
+    raw = text.splitlines()
+    for i, line in enumerate(raw):
         stripped = line.strip()
         if not stripped:
             if lines: break
             continue
-        if stripped.startswith(("#", "!", "[", "<", "|", "---", "```")): continue
-        lines.append(re.sub(r"[*_`>]", "", stripped))
+        if stripped.startswith(("#", "|", "---", "```")): continue
+        if re.fullmatch(r"[=\-~_ ]+", stripped): continue  # setext underline
+        nxt = raw[i + 1].strip() if i + 1 < len(raw) else ""
+        if re.fullmatch(r"=+", nxt): continue  # setext heading title
+        cleaned = strip_html(re.sub(r"[*_`]", "", stripped.lstrip("> ")))
+        if not cleaned: continue
+        lines.append(cleaned)
         if sum(len(x) for x in lines) > 300: break
-    return clean(" ".join(lines))[:400]
+    return strip_html(" ".join(lines))[:400]
 
 def readme_commands(text, limit=8):
     """Commands from install/usage sections first, then any shell code block."""
@@ -434,7 +573,7 @@ def readme_commands(text, limit=8):
                     if len(commands) >= limit: return commands
     return commands
 
-def find_run_commands(project, kinds):
+def find_run_commands(project, kinds, use_venv=False):
     runs = []
     def add(cmd):
         if cmd and cmd not in runs: runs.append(cmd)
@@ -445,10 +584,39 @@ def find_run_commands(project, kinds):
             section = re.search(r"\[project\.scripts\](.*?)(?:\n\[|\Z)", text, re.S)
             if section:
                 for name in re.findall(r"^([A-Za-z0-9_.-]+)\s*=", section.group(1), re.M):
+                    if use_venv:
+                        bindir = ".venv/Scripts" if os.name == "nt" else ".venv/bin"
+                        add(f"{bindir}/{name}")
+                    else:
+                        add(name)
+        setup_py = project / "setup.py"
+        if setup_py.is_file() and not runs:
+            stext = setup_py.read_text(encoding="utf-8", errors="replace")
+            for name in re.findall(r"['\"]([A-Za-z0-9_.-]+)\s*=", stext):
+                if use_venv:
+                    bindir = ".venv/Scripts" if os.name == "nt" else ".venv/bin"
+                    add(f"{bindir}/{name}")
+                else:
                     add(name)
         if (project / "manage.py").is_file(): add("python manage.py runserver")
-        for entry in ("main.py", "app.py", "run.py", "cli.py"):
+        for entry in ("main.py", "app.py", "run.py", "cli.py", "__main__.py"):
             if (project / entry).is_file(): add(f"python {entry}")
+        # Root script named after the project (microblog.py, pirate.py, ...),
+        # or any root script with a __main__ guard, is an entry point —
+        # never call such a project "likely a library".
+        project_names = {project.name.lower(), project.name.lower().replace("-", "_"),
+                         project.name.lower().replace("_", "-")}
+        for script in sorted(project.glob("*.py")):
+            stem = script.stem.lower()
+            if stem in ("setup", "conftest", "__init__") or stem.startswith("test_") or stem.endswith("_test"):
+                continue
+            if f"python {script.name}" in runs: continue
+            if stem in project_names:
+                add(f"python {script.name}")
+            elif not runs:
+                try: body = script.read_text(encoding="utf-8", errors="replace")
+                except OSError: body = ""
+                if "__main__" in body: add(f"python {script.name}")
         if not runs and (project / "src").is_dir():
             add("(library: import it in your Python code)")
     if "Node.js" in kinds:
@@ -457,7 +625,25 @@ def find_run_commands(project, kinds):
             scripts = data.get("scripts", {})
             for name in ("start", "dev", "serve"):
                 if name in scripts: add(f"npm run {name}")
-            if data.get("bin"): add("npx " + project.name)
+            # The bin name/path come from package.json, never the folder name:
+            # is-online-cli's command is `is-online`, and a project's own bin
+            # is not linked into its node_modules/.bin, so run the file.
+            bin_field = data.get("bin")
+            entries = {}
+            if isinstance(bin_field, str) and bin_field:
+                pkg_name = str(data.get("name") or project.name).split("/")[-1]
+                entries[pkg_name] = bin_field
+            elif isinstance(bin_field, dict):
+                entries = {str(k): str(v) for k, v in bin_field.items() if v}
+            for bin_name, bin_path in entries.items():
+                rel = bin_path[2:] if bin_path.startswith("./") else bin_path
+                if not re.fullmatch(r"[A-Za-z0-9_./-]+", rel) or ".." in Path(rel).parts:
+                    continue
+                linked = project / "node_modules" / ".bin" / bin_name
+                if linked.exists() and re.fullmatch(r"[A-Za-z0-9_.-]+", bin_name):
+                    add(f"./node_modules/.bin/{bin_name}")
+                else:
+                    add(f"node {rel}")
         except Exception: pass
     if "Rust" in kinds and (project / "src" / "main.rs").is_file(): add("cargo run --release")
     if "Go" in kinds and (project / "main.go").is_file(): add("go run .")
@@ -488,12 +674,12 @@ def install_plan(project, kinds):
         plan.append((action, kind, tool, available))
     return plan
 
-def bottom_line(project, meta, kinds, compact=False):
+def bottom_line(project, meta, kinds, compact=False, use_venv=False):
     ar = LANG == "ar"
     readme = read_readme(project)
-    desc = clean(meta.get("description") or "") or readme_first_paragraph(readme) or "-"
+    desc = strip_html(meta.get("description") or "") or readme_first_paragraph(readme) or "-"
     plan = install_plan(project, kinds)
-    runs = find_run_commands(project, kinds)
+    runs = find_run_commands(project, kinds, use_venv=use_venv)
     commands = readme_commands(readme)
     lines = []
     lines.append("=" * 46)
@@ -512,6 +698,9 @@ def bottom_line(project, meta, kinds, compact=False):
         lines.append("التثبيت: ما يحتاج تثبيت اعتماديات معروفة." if ar else "Install: no known dependency step.")
     if runs:
         lines.append(("التشغيل: " if ar else "Run: ") + "  |  ".join(runs[:4]))
+    elif kinds == ["Unknown"]:
+        lines.append("التشغيل: لا نظام بناء مكتشف؛ راجع ملفات المشروع وREADME لطريقة الاستخدام." if ar
+                     else "Run: no build system detected; check the project files and README for how to use it.")
     else:
         lines.append("التشغيل: ما لقيت أمر تشغيل واضح؛ غالبًا مكتبة تُستورد أو يُرجع لتوثيقه." if ar
                      else "Run: no clear entry point; likely a library.")
@@ -522,9 +711,6 @@ def bottom_line(project, meta, kinds, compact=False):
         lines.append(("تنبيه: ما شغّلت كود المشروع؛ التثبيت والتشغيل بموافقتك فقط." if ar
                       else "Note: project code was not run; install/run need your approval."))
     return "\n".join(lines)
-
-TERMUX_PKG = {"npm": "nodejs", "go": "golang", "cargo": "rust", "composer": "composer",
-              "bundle": "ruby", "mvn": "maven", "mix": "elixir", "python": "python"}
 
 def verify_install(project, kinds, use_venv=False):
     checks = []
@@ -538,8 +724,8 @@ def verify_install(project, kinds, use_venv=False):
     return checks
 
 def auto_install(project, meta, kinds, use_venv=False, assume_yes=False, run_after=False):
-    summary = bottom_line(project, meta, kinds)
-    print("\n" + bottom_line(project, meta, kinds, compact=True))
+    summary = bottom_line(project, meta, kinds, use_venv=use_venv)
+    print("\n" + bottom_line(project, meta, kinds, compact=True, use_venv=use_venv))
     summary_path = project / "ABU-SAAD-SUMMARY.md"
     try:
         summary_path.write_text(summary + "\n", encoding="utf-8")
@@ -548,10 +734,8 @@ def auto_install(project, meta, kinds, use_venv=False, assume_yes=False, run_aft
         pass
     full_plan = install_plan(project, kinds)
     missing = [(k, tool) for _a, k, tool, ok in full_plan if not ok]
-    pkg_names = sorted({TERMUX_PKG[tool] for _k, tool in missing if tool in TERMUX_PKG})
-    unfixable = [(k, tool) for k, tool in missing if tool not in TERMUX_PKG]
-    for kind, tool in unfixable:
-        print(f"{t('need_tool')}: {tool} ({kind})")
+    # pkg exists only on Termux; never suggest or run it elsewhere.
+    pkg_names = sorted({TERMUX_PKG[tool] for _k, tool in missing if tool in TERMUX_PKG}) if is_termux() else []
     if full_plan:
         print(f"\n{t('auto_plan')}: " + " + ".join(kind for _a, kind, _t, _ok in full_plan) +
               (f"  +  pkg install {' '.join(pkg_names)}" if pkg_names else ""))
@@ -562,6 +746,8 @@ def auto_install(project, meta, kinds, use_venv=False, assume_yes=False, run_aft
             subprocess.run(["pkg", "install", "-y"] + pkg_names, check=False)
         plan = [(a, k, tool) for a, k, tool, _ok in full_plan
                 if _ok or shutil.which(tool) is not None or k == "Python"]
+        skipped = [(k, tool) for _a, k, tool, _ok in full_plan
+                   if not _ok and shutil.which(tool) is None and k != "Python"]
         results = []
         for action, kind, _tool in plan:
             if action == "py": results.append(install_python(project, use_venv=use_venv, approve=False))
@@ -569,12 +755,24 @@ def auto_install(project, meta, kinds, use_venv=False, assume_yes=False, run_aft
             else: results.append(install_other(action, project, approve=False))
         checks = verify_install(project, kinds, use_venv=use_venv)
         verified = all(ok for _k, ok in checks) if checks else True
-        if all(results) and verified and not unfixable:
+        if plan and all(results) and verified and not skipped:
             print("خلصت كل حاجة. المشروع جاهز." if LANG == "ar" else "All done. The project is ready.")
         else:
-            print("خلصت اللي أقدر عليه؛ باقي خطوات فشلت أو أدوات ناقصة فوق." if LANG == "ar"
-                  else "Finished what I could; some steps failed or tools are missing above.")
-    runs = find_run_commands(project, kinds)
+            # Honest ending: name exactly what is still missing.
+            if LANG == "ar":
+                print("ما خلصت كل حاجة؛ المشروع منزّل لكن التثبيت ناقص.")
+            else:
+                print("Not finished: the project is downloaded, but installation is incomplete.")
+            for kind, tool in skipped:
+                print(f"{t('need_tool')}: {tool} ({kind})")
+                print("  " + tool_install_hint(tool))
+            if results and not all(results):
+                print("بعض خطوات التثبيت فشلت؛ راجع الرسائل فوق." if LANG == "ar"
+                      else "Some install steps failed; see the messages above.")
+            if not verified:
+                print("التحقق بعد التثبيت ما أكّد اكتمال الاعتماديات." if LANG == "ar"
+                      else "Post-install verification did not confirm the dependencies.")
+    runs = find_run_commands(project, kinds, use_venv=use_venv)
     runnable = [r for r in runs if not r.startswith("(")]
     if runnable:
         print(("للتشغيل: " if LANG == "ar" else "To run: ") + runnable[0])
@@ -586,15 +784,42 @@ def auto_install(project, meta, kinds, use_venv=False, assume_yes=False, run_aft
 
 def download_repo(owner,repo,out,ref=None,expected_sha256=None,use_venv=False,auto=False,assume_yes=False,run_after=False):
     say("checking",f"{owner}/{repo}")
-    meta=api(f"https://api.github.com/repos/{owner}/{repo}")
-    branch=validate_ref(ref) or meta.get("default_branch") or "main"
-    print(f"Ref: {clean(branch)}  Stars: {meta.get('stargazers_count', 0)}  Language: {clean(meta.get('language') or '-')}")
+    requested_ref = validate_ref(ref)
+    meta = None
+    api_ok = True
+    try:
+        meta=api(f"https://api.github.com/repos/{owner}/{repo}")
+    except Exception as e:
+        if not api_unavailable(e):
+            raise
+        api_ok = False
+        meta = {"full_name": f"{owner}/{repo}"}
+    branch=requested_ref or meta.get("default_branch")
+    if api_ok:
+        print(f"Ref: {clean(branch or 'main')}  Stars: {meta.get('stargazers_count', 0)}  Language: {clean(meta.get('language') or '-')}")
+    download_method = "api"
     with tempfile.TemporaryDirectory(prefix="abu_saad_") as tmp:
         tmp=Path(tmp); archive=tmp/"source.zip"
-        checksum, _ = download_to_file(
-            f"https://api.github.com/repos/{owner}/{repo}/zipball/{urllib.parse.quote(branch, safe='')}",
-            archive, MAX_SOURCE_BYTES, timeout=300, expected_sha256=expected_sha256, resume=True,
-            headers={"Accept": "application/vnd.github+json"})
+        if not api_ok:
+            # API quota/outage: bypass it entirely. With no ref given the
+            # default branch is unknown, so main then master are tried.
+            checksum, branch = download_codeload(owner, repo, archive, ref=requested_ref,
+                                                 expected_sha256=expected_sha256)
+            download_method = "codeload-fallback"
+        else:
+            branch = branch or "main"
+            try:
+                checksum, _ = download_to_file(
+                    f"https://api.github.com/repos/{owner}/{repo}/zipball/{urllib.parse.quote(branch, safe='')}",
+                    archive, MAX_SOURCE_BYTES, timeout=300, expected_sha256=expected_sha256, resume=True,
+                    headers={"Accept": "application/vnd.github+json"})
+            except Exception as e:
+                if not api_unavailable(e):
+                    raise
+                checksum, branch = download_codeload(owner, repo, archive, ref=branch,
+                                                     expected_sha256=expected_sha256)
+                download_method = "codeload-fallback"
+        print(f"Ref: {clean(branch)}")
         print(f"{t('checksum')}: {checksum}")
         unpack=tmp/"unpack"; unpack.mkdir(); skipped=safe_extract(archive,unpack)
         if skipped: print(f"Skipped {len(skipped)} symlink(s) for safety: {', '.join(clean(x) for x in skipped[:5])}")
@@ -616,6 +841,7 @@ def download_repo(owner,repo,out,ref=None,expected_sha256=None,use_venv=False,au
         metadata = {
             "owner": owner, "repo": repo, "url": f"https://github.com/{owner}/{repo}",
             "ref": branch, "source_sha256": checksum,
+            "download_method": download_method,
             "downloaded_at": datetime.now(timezone.utc).isoformat(),
             "installer_version": VERSION,
             "description": meta.get("description"), "language": meta.get("language"),
